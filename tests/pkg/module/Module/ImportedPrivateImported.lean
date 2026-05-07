@@ -15,3 +15,6 @@ public import Module.PrivateImported
 
 /-! #12833: namespaces privately imported but publicly used must be re-exported. -/
 open Namespaced
+
+/-! Codegen should not fail on attempted trivial structure/enum optimization revealing private data. -/
+def f : StructWithPrivImportedFieldType := default
