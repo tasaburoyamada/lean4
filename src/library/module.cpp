@@ -555,6 +555,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
         compacted_region * region = new compacted_region(
             data_section_sz, buffer + data_section_off,
             base_addr + data_section_off, is_mmap, free_data,
+            olean_fn,
             std::move(dep_regions),
             std::move(lib_relocs), std::move(closure_offsets));
 #if defined(__has_feature)

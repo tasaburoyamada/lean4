@@ -12,6 +12,7 @@ public import Lean.Util.Profiler
 import Lean.Compiler.Options
 import Lean.Linter.PersistentLintLog
 import Lean.Util.ProfilerServer
+import all Lean.Environment  -- for `runInitAttrs` for snapshots
 
 public section
 
@@ -135,6 +136,44 @@ def process (input : String) (env : Environment) (opts : Options) (fileName : Op
   let s ← IO.processCommands inputCtx { : Parser.ModuleParserState } (Command.mkState env {} opts)
   pure (s.commandState.env, s.commandState.messages)
 
+/--
+Loads a snapshot saved by `--incr-(header-)save`. The sidecar lists the snapshot's dep paths in
+load order, one path per region that was in `env.header.regions` at save time.
+
+The fresh `depRegions` are returned alongside the snapshot: the loaded snapshot's embedded
+`env.header.regions` is an `Array CompactedRegion` (= `Array USize`) saved as raw bytes by the
+compactor, so its entries are the previous process's stale pointers. A subsequent `--incr-save`
+must use these freshly-loaded pointers as `depRegions` instead.
+-/
+private unsafe def loadIncrSnapshot (fname : System.FilePath) :
+    IO (Option (Language.Lean.InitialSnapshot × Array CompactedRegion)) := do
+  let depsFile : System.FilePath := ⟨fname.toString ++ ".deps"⟩
+  unless ← depsFile.pathExists do return none
+  let depPaths : Array System.FilePath := (← IO.FS.lines depsFile).map (⟨·⟩)
+  let mut depRegions : Array CompactedRegion := #[]
+  for p in depPaths do
+    -- NOTE: `depRegions` must be passed for `.olean <- .olean.server ...` pointer reuse
+    let (_, region) ← CompactedRegion.read (α := ModuleData) p depRegions
+    depRegions := depRegions.push region
+  let (data, _region) ←
+    CompactedRegion.read (α := Language.Lean.InitialSnapshot) fname depRegions
+  return some (data, depRegions)
+
+/--
+Resolves every `SnapshotTask.cancelTk?` reachable from the given snapshot tree. The compactor
+walks the snapshot object graph and calls `lean_task_get` on each `Task` it encounters; an
+unresolved `CancelToken.promise` (which is the default state on successful elaboration, where
+nothing calls `cancel`) is a `Promised` task and would block the compactor indefinitely. We
+fire each token here so the underlying promise transitions to `Finished` before save. Side
+effects of `set` (firing `onSet` callbacks, writing `setRef := true`) should be harmless this late
+in elaboration and become inert in the saved region.
+-/
+private partial def resolveCancelTokensForSave (s : Language.SnapshotTree) : BaseIO Unit := do
+  for child in s.children do
+    if let some tk := child.cancelTk? then
+      tk.set
+    resolveCancelTokensForSave child.get
+
 def runFrontend
     (input : String)
     (opts : Options)
@@ -148,10 +187,19 @@ def runFrontend
     (plugins : Array Plugin := #[])
     (printStats : Bool := false)
     (setup? : Option ModuleSetup := none)
+    (incrFileName? : Option System.FilePath := none)
+    (incrSaveFileName? : Option System.FilePath := none)
+    (incrLoadFileName? : Option System.FilePath := none)
+    (incrHeaderSaveFileName? : Option System.FilePath := none)
     : IO (Option Environment) := do
   let startTime := (← IO.monoNanosNow).toFloat / 1000000000
   let inputCtx := Parser.mkInputContext input fileName
-  let opts := Lean.internal.cmdlineSnapshots.setIfNotSet opts true
+  -- --incr sets both load and save; --incr-load/--incr-save override individually
+  let loadFile? := incrLoadFileName? <|> incrFileName?
+  let saveFile? := incrSaveFileName? <|> incrFileName?
+  -- default `cmdlineSnapshots` to true (not done as default value for API back-compat reasons)
+  -- except when full-snapshotting so that enough information for resumption is available
+  let opts := Lean.internal.cmdlineSnapshots.setIfNotSet opts saveFile?.isNone
   -- default to async elaboration; see also `Elab.async` docs
   let opts := Elab.async.setIfNotSet opts true
   let ctx := { inputCtx with }
@@ -175,8 +223,20 @@ def runFrontend
         isModule := stx.isModule
         mainModuleName, opts, trustLevel, plugins
       }
+  let loaded? ← loadFile?.bindM fun incrFile => do
+    let some (snap, depRegions) ← unsafe loadIncrSnapshot incrFile | return none
+    if let some res := snap.processedResult.get then
+      withImporting do
+        runInitAttrs res.cmdState.env opts
+      -- `withImporting` resets the initializer-execution flag in `finally`, but the slow path in
+      -- `Language.Lean.process` (taken when the loaded header doesn't match the new file's
+      -- imports) calls `importModules`, which in turn requires the flag to be set. Restore it.
+      unsafe enableInitializersExecution
+    return some (snap, depRegions)
+  let old? := loaded?.map (·.1)
+  let loadedDepRegions? := loaded?.map (·.2)
   let processor := Language.Lean.process
-  let snap ← processor setup none ctx
+  let snap ← processor setup old? ctx
   let snaps := Language.toSnapshotTree snap
   let severityOverrides := errorOnKinds.foldl (·.insert · .error) {}
 
@@ -187,6 +247,42 @@ def runFrontend
     | return none
   let env := cmdState.env
   let finalOpts := cmdState.scopes[0]!.opts
+
+  -- Each snapshot save below also writes a `<file>.deps` sidecar: the dep paths in load order
+  -- (parallel to `env.header.regions`, since `env.header.modules` is indexed by `ModuleIdx`).
+  -- `loadIncrSnapshotImpl` reads it to load the snapshot's cross-region pointer targets first.
+  -- On a warm `--incr` run, `env.header.regions` inside the reused loaded snapshot holds stale
+  -- pointers from the previous process (see `loadIncrSnapshotImpl`); use the fresh pointers
+  -- threaded out of the load instead.
+  let saveRegions := loadedDepRegions?.getD env.header.regions
+  -- save incremental snapshot for next invocation
+  if let some incrFile := saveFile? then
+    try
+      -- Per-command `CancelToken`s are left unresolved on success; their internal `Promise`
+      -- tasks would block the compactor's `lean_task_get`. Fire them all before save.
+      resolveCancelTokensForSave (Language.toSnapshotTree snap)
+      let compactor ← (unsafe CompactedRegion.save incrFile `_snap snap
+        saveRegions none (allowClosures := true))
+      let depPaths : Array System.FilePath := saveRegions.map CompactedRegion.filePath
+      IO.FS.writeFile ⟨incrFile.toString ++ ".deps"⟩ <|
+        String.intercalate "\n" (depPaths.toList.map (·.toString))
+      Runtime.forget compactor
+    catch _ => pure ()
+  -- save header-only snapshot (skips elaborated command bodies)
+  if let some incrFile := incrHeaderSaveFileName? then
+    try
+      let headerSnap := Language.Lean.truncateToHeader snap
+      -- Annotate the saved env with the indices of modules that have non-empty `[init]` entries
+      -- so `runInitAttrs` on `--incr-load` can skip the dep-page-faulting full walk.
+      let initIdxs := unsafe collectInitModuleIdxs env
+      let headerSnap := Language.Lean.setInitModuleIdxs headerSnap initIdxs
+      let compactor ← (unsafe CompactedRegion.save incrFile `_snap headerSnap
+        saveRegions none (allowClosures := true))
+      let depPaths : Array System.FilePath := saveRegions.map CompactedRegion.filePath
+      IO.FS.writeFile ⟨incrFile.toString ++ ".deps"⟩ <|
+        String.intercalate "\n" (depPaths.toList.map (·.toString))
+      Runtime.forget compactor
+    catch _ => pure ()
 
   -- stats should be displayed even if there are (non-import) errors
   if printStats then

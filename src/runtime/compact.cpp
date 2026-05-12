@@ -239,8 +239,8 @@ object_offset object_compactor::to_offset(object * o) {
     }
 }
 
-object * object_compactor::copy_object(object * o) {
-    size_t sz  = lean_object_byte_size(o);
+object * object_compactor::copy_object(object * o, size_t sz) {
+    if (sz == 0) sz = lean_object_byte_size(o);
     void * mem = alloc(sz);
     memcpy(mem, o, sz);
     object * r = static_cast<object*>(mem);
@@ -248,7 +248,6 @@ object * object_compactor::copy_object(object * o) {
     lean_assert(!lean_has_rc(r));
     lean_assert(lean_ptr_tag(r) == lean_ptr_tag(o));
     lean_assert(lean_ptr_other(r) == lean_ptr_other(o));
-    lean_assert(lean_object_byte_size(r) == sz);
     return r;
 }
 
@@ -343,9 +342,10 @@ bool object_compactor::insert_thunk(object * o) {
     object_offset c = to_offset(v);
     if (c == g_null_offset)
         return false;
-    object * r = copy_object(o);
+    size_t sz = sizeof(lean_thunk_object);
+    object * r = copy_object(o, sz);
     lean_to_thunk(r)->m_value = c;
-    save_max_sharing(o, r, lean_object_byte_size(o));
+    save_max_sharing(o, r, sz);
     return true;
 }
 
@@ -354,9 +354,10 @@ bool object_compactor::insert_ref(object * o) {
     object_offset c = to_offset(v);
     if (c == g_null_offset)
         return false;
-    object * r = copy_object(o);
+    size_t sz = sizeof(lean_ref_object);
+    object * r = copy_object(o, sz);
     lean_to_ref(r)->m_value = c;
-    save_max_sharing(o, r, lean_object_byte_size(o));
+    save_max_sharing(o, r, sz);
     return true;
 }
 
@@ -365,10 +366,11 @@ bool object_compactor::insert_task(object * o) {
     object_offset c = to_offset(v);
     if (c == g_null_offset)
         return false;
-    object * r = copy_object(o);
+    size_t sz = sizeof(lean_task_object);
+    object * r = copy_object(o, sz);
     lean_assert(lean_to_task(r)->m_imp == nullptr);
     lean_to_task(r)->m_value = c;
-    save_max_sharing(o, r, lean_object_byte_size(o));
+    save_max_sharing(o, r, sz);
     return true;
 }
 
@@ -404,9 +406,10 @@ bool object_compactor::insert_promise(object * o) {
     object_offset c = to_offset(t);
     if (c == g_null_offset)
         return false;
-    object * r = copy_object(o);
+    size_t sz = sizeof(lean_promise_object);
+    object * r = copy_object(o, sz);
     lean_to_promise(r)->m_result = (lean_task_object *)c;
-    save_max_sharing(o, r, lean_object_byte_size(o));
+    save_max_sharing(o, r, sz);
     return true;
 }
 
@@ -524,6 +527,7 @@ void object_compactor::operator()(object * o) {
 }
 
 compacted_region::compacted_region(size_t sz, void * data, void * base_addr, bool is_mmap, std::function<void()> free_data,
+                                   std::string fname,
                                    std::vector<compacted_region *> dep_regions,
                                    std::vector<std::pair<size_t, ptrdiff_t>> lib_relocs,
                                    std::vector<size_t> closure_offsets):
@@ -534,6 +538,7 @@ compacted_region::compacted_region(size_t sz, void * data, void * base_addr, boo
     m_begin(data),
     m_next(data),
     m_end(static_cast<char*>(data)+sz),
+    m_fname(std::move(fname)),
     m_dep_regions(std::move(dep_regions)),
     m_lib_relocs(std::move(lib_relocs)),
     m_closure_offsets(std::move(closure_offsets)) {
@@ -744,6 +749,10 @@ extern "C" LEAN_EXPORT uint8 lean_compacted_region_is_memory_mapped(usize region
 
 extern "C" LEAN_EXPORT usize lean_compacted_region_size(usize region) {
     return reinterpret_cast<compacted_region *>(region)->size();
+}
+
+extern "C" LEAN_EXPORT obj_res lean_compacted_region_fname(usize region) {
+    return mk_string(reinterpret_cast<compacted_region *>(region)->fname());
 }
 
 extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(usize region, object *) {

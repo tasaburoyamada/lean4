@@ -807,4 +807,59 @@ where goCmd snap :=
   else
     snap.elabSnap.resultSnap.get.cmdState
 
+/--
+Truncates an initial snapshot to contain only header data (up to and including
+`HeaderProcessedSnapshot`) by replacing `firstCmdSnap` with a synthetic terminal
+`CommandParsedSnapshot` whose `cmdState` is the post-import initial state.
+This discards all elaborated command data (syntax trees, parser states, per-command
+elabSnaps, final cmdState) while preserving the imported environment.
+-/
+def truncateToHeader (snap : InitialSnapshot) : InitialSnapshot := Id.run do
+  let some parsed := snap.result? | return snap
+  let processed := parsed.processedSnap.get
+  let some hps := processed.result? | return snap
+  -- Construct a synthetic terminal CommandParsedSnapshot whose cmdState is the
+  -- initial post-import state, effectively representing "no commands elaborated".
+  let resultSnap : CommandResultSnapshot := {
+    diagnostics := .empty
+    cmdState := hps.cmdState
+  }
+  let elabSnap : CommandElaboratingSnapshot := {
+    diagnostics := .empty
+    elabSnap := default
+    resultSnap := .finished none resultSnap
+    infoTreeSnap := .finished none { diagnostics := .empty }
+    reportSnap := default
+  }
+  let termCmd : CommandParsedSnapshot := {
+    diagnostics := .empty
+    stx := .missing
+    parserState := default
+    elabSnap
+    nextCmdSnap? := none
+  }
+  let newProcessed : HeaderProcessedSnapshot := { processed with
+    result? := some { hps with
+      firstCmdSnap := .finished none termCmd } }
+  { snap with
+    result? := some { parsed with
+      processedSnap := .finished none newProcessed } }
+
+/--
+Sets the post-import `cmdState`'s `Environment.header.initModuleIdxs`. Used at
+`--incr-header-save` time to record which modules `runInitAttrs` actually needs to visit
+on a later `--incr-load`, so the loader can skip the rest.
+-/
+def setInitModuleIdxs (snap : InitialSnapshot) (idxs : Array Nat) : InitialSnapshot := Id.run do
+  let some parsed := snap.result? | return snap
+  let processed := parsed.processedSnap.get
+  let some hps := processed.result? | return snap
+  let newCmdState := { hps.cmdState with
+    env := hps.cmdState.env.setInitModuleIdxs idxs }
+  let newProcessed : HeaderProcessedSnapshot := { processed with
+    result? := some { hps with cmdState := newCmdState } }
+  { snap with
+    result? := some { parsed with
+      processedSnap := .finished none newProcessed } }
+
 end Lean

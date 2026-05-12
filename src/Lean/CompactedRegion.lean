@@ -26,6 +26,13 @@ public opaque CompactedRegion.isMemoryMapped : CompactedRegion → Bool
 public opaque CompactedRegion.size : CompactedRegion → USize
 
 /--
+The path of the file this region was loaded from, or empty for regions constructed in-memory
+without an associated file (e.g. directly from a `Compactor`).
+-/
+@[extern "lean_compacted_region_fname"]
+public opaque CompactedRegion.filePath : CompactedRegion → System.FilePath
+
+/--
 Frees a compacted region and its contents. No live references to the contents may exist at the
 time of invocation.
 -/

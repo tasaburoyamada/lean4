@@ -54,7 +54,7 @@ class LEAN_EXPORT object_compactor {
     void save_max_sharing(object * o, object * new_o, size_t new_o_sz);
     object_offset to_offset(object * o);
     void insert_terminator(object * o);
-    object * copy_object(object * o);
+    object * copy_object(object * o, size_t sz = 0);
     bool insert_constructor(object * o);
     bool insert_array(object * o);
     void insert_sarray(object * o);
@@ -97,6 +97,9 @@ class LEAN_EXPORT compacted_region {
     void * m_begin;
     void * m_next;
     void * m_end;
+    // Path of the file this region was loaded from (empty when constructed in-memory rather
+    // than read from disk). Lets snapshot save re-derive its dep paths from `env.header.regions`.
+    std::string m_fname;
     // Dependency regions for cross-region pointer fixup
     std::vector<compacted_region *> m_dep_regions;
     // Sorted (old_base, delta) pairs for closure function pointer relocation
@@ -119,6 +122,7 @@ public:
     /* Creates a compacted object region using the given region in memory.
        This object takes ownership of the region. */
     compacted_region(size_t sz, void * data, void * base_addr, bool is_mmap, std::function<void()> free_data,
+                     std::string fname = {},
                      std::vector<compacted_region *> dep_regions = {},
                      std::vector<std::pair<size_t, ptrdiff_t>> lib_relocs = {},
                      std::vector<size_t> closure_offsets = {});
@@ -134,6 +138,7 @@ public:
     bool is_memory_mapped() const { return m_is_mmap; }
     size_t size() const { return m_size; }
     void * base_addr() const { return m_base_addr; }
+    std::string const & fname() const { return m_fname; }
     void * begin() const { return m_begin; }
 };
 }

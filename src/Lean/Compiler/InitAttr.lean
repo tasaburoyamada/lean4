@@ -160,9 +160,19 @@ def declareBuiltin (forDecl : Name) (value : Expr) : CoreM Unit :=
 private unsafe def runInitAttrs (env : Environment) (opts : Options) : IO Unit := do
   if !(← isInitializerExecutionEnabled) then
     throw <| IO.userError "`enableInitializersExecution` must be run before calling `importModules (loadExts := true)`"
-  -- **Note**: `ModuleIdx` is not an abbreviation, and we don't have instances for it.
-  -- Thus, we use `(modIdx : Nat)`
-  for mod in env.header.modules, (modIdx : Nat) in 0...* do
+  let initIdxs := env.header.initModuleIdxs
+  if initIdxs.isEmpty then
+    for mod in env.header.modules, modIdx in 0...* do
+      initMod mod modIdx
+  else
+    -- Snapshot fast path: only visit modules with `[init]` entries; the rest were
+    -- determined at save time to have nothing for `runInitAttrs` to do, so we skip them
+    -- and avoid touching their dep-region pages.
+    for modIdx in initIdxs do
+      if h : modIdx < env.header.modules.size then
+        initMod env.header.modules[modIdx] modIdx
+where
+  initMod (mod : EffectiveImport) (modIdx : Nat) : IO Unit := do
     let initRuntime := Elab.inServer.get opts || mod.irPhases != .runtime
 
     -- any native Lean code reachable by the interpreter (i.e. from shared
@@ -173,15 +183,15 @@ private unsafe def runInitAttrs (env : Environment) (opts : Options) : IO Unit :
       let initializedRuntime ← pure initRuntime <&&> runModInit (phases := .runtime) mod.module pkg?
       let initializedComptime ← runModInit (phases := .comptime) mod.module pkg?
       if initializedRuntime || initializedComptime then
-        continue
+        return
     else
       if (← runModInit (phases := .all) mod.module pkg?) then
-        continue
+        return
 
     -- As `[init]` decls can have global side effects, ensure we run them at most once,
     -- just like the compiled code does.
     if (← interpretedModInits.get).contains mod.module then
-      continue
+      return
     interpretedModInits.modify (·.insert mod.module)
     let modEntries := regularInitAttr.ext.getModuleEntries env modIdx
     -- `getModuleIREntries` is identical to `getModuleEntries` if we loaded only one of
@@ -199,5 +209,19 @@ private unsafe def runInitAttrs (env : Environment) (opts : Options) : IO Unit :
         initFn
       else
         runInit env opts decl initDecl
+
+/--
+Walks `env.header.modules` once and returns the indices of modules with non-empty `regularInitAttr`
+entries, i.e. those that `runInitAttrs` would actually do work for. Intended to be called at
+snapshot-save time so the saved env's `header.initModuleIdxs` lets later `runInitAttrs` skip the
+page-faulting full walk.
+-/
+def collectInitModuleIdxs (env : Environment) : Array Nat := Id.run do
+  let mut idxs := Array.emptyWithCapacity env.header.modules.size
+  for modIdx in 0...env.header.modules.size do
+    if !(regularInitAttr.ext.getModuleEntries env modIdx).isEmpty ||
+        !(regularInitAttr.ext.getModuleIREntries env modIdx).isEmpty then
+      idxs := idxs.push modIdx
+  return idxs
 
 end Lean

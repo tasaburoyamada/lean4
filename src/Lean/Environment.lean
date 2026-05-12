@@ -173,6 +173,14 @@ structure EnvironmentHeader where
   importAllModules : Array EffectiveImport := modules.filter (·.importAll)
   /-- Module data for all imported modules. -/
   moduleData   : Array ModuleData := #[]
+  /--
+  Optional load-time hint listing the indices into `modules` of all modules that have non-empty
+  `regularInitAttr` entries. When populated (currently only by `--incr-header-save`), `runInitAttrs`
+  iterates just these indices instead of all of `modules`, avoiding O(n) page faults from touching
+  dep-region `Name`s for the (typically much larger) set of modules that have no init code at all.
+  Empty by default; the full walk is used as a fallback.
+  -/
+  initModuleIdxs : Array Nat := #[]
   deriving Nonempty
 
 /--
@@ -1155,6 +1163,12 @@ def setMainModule (env : Environment) (m : Name) : Environment := Id.run do
       env := unsafe unsafeCast env
     }) }
 
+/-- Sets `header.initModuleIdxs` so that subsequent calls to `runInitAttrs` can iterate just
+    that subset of modules instead of `header.modules` in full. Used at `--incr-header-save`
+    time. -/
+def setInitModuleIdxs (env : Environment) (idxs : Array Nat) : Environment :=
+  env.modifyCheckedAsync ({ · with header.initModuleIdxs := idxs })
+
 def mainModule (env : Environment) : Name :=
   env.header.mainModule
 
@@ -1765,7 +1779,7 @@ def readModuleData (fname : @& System.FilePath) : IO (ModuleData × CompactedReg
 /--
   Free compacted regions of imports. No live references to imported objects may exist at the time of invocation; in
   particular, `env` should be the last reference to any `Environment` derived from these imports. -/
-@[noinline, export lean_environment_free_regions]
+@[noinline]
 unsafe def Environment.freeRegions (env : Environment) : IO Unit :=
   /-
     NOTE: This assumes `env` is not inferred as a borrowed parameter, and is freed after extracting the `header` field.
