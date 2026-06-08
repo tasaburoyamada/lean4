@@ -14,18 +14,18 @@ set_option doc.verso true
 
 namespace Lake
 
-/-- Creates any missing parent directories of {lean}`path`. -/
+/-- Creates any missing parent directories. -/
 public def createParentDirs (path : FilePath) : IO Unit := do
   if let some dir := path.parent then IO.FS.createDirAll dir
 
-/-- Remove the file at {lean}`path` if it exists. -/
+/-- Remove the file if it exists. -/
 public def removeFileIfExists (path : FilePath) : IO Unit := do
   try IO.FS.removeFile path catch
     | .noFileOrDirectory .. => pure ()
     | e => throw e
 
 /--
-Write the UTF-8 encoded string {lean}`content` to {lean}`path`.
+Write the UTF-8 encoded string to path.
 If the file already exists, does nothing.
 -/
 public def writeFileIfNew (path : FilePath) (content : String) : IO Unit := do
@@ -35,7 +35,7 @@ public def writeFileIfNew (path : FilePath) (content : String) : IO Unit := do
   h.putStr content
 
 /--
-Write the bytes of {lean}`content` to {lean}`path`.
+Write the bytes to path.
 If the file already exists, does nothing.
 -/
 public def writeBinFileIfNew (path : FilePath) (content : ByteArray) : IO Unit := do
@@ -46,36 +46,32 @@ public def writeBinFileIfNew (path : FilePath) (content : ByteArray) : IO Unit :
 
 /--
 Remove a directory and all its contents.
-Like {lean}`IO.FS.removeDirAll`, but does not fail if {lean}`path` does not exist
-or if a file is first deleted by a racing process.
 -/
 public partial def removeDirAllIfExists (path : FilePath) : IO Unit := do
   let ents ← try path.readDir catch
-    | .noFileOrDirectory .. => return -- path did not exist or something else was faster
+    | .noFileOrDirectory .. => return 
     | e => throw e
   for ent in ents do
-    -- Do not follow symlinks
     let mdata ← try ent.path.symlinkMetadata catch
-      | .noFileOrDirectory .. => continue -- something else was faster
+      | .noFileOrDirectory .. => continue 
       | e => throw e
     if mdata.type == .dir then
       removeDirAllIfExists ent.path
     else
       removeFileIfExists ent.path
   try IO.FS.removeDir path catch
-    | .noFileOrDirectory .. => return -- something else was faster
+    | .noFileOrDirectory .. => return 
     | e => throw e
 
-/-- Copy a file from {lean}`src` to {lean}`dst`. -/
+/-- Copy a file from src to dst. -/
 public def copyFile (src dst : FilePath) : IO Unit := do
   let contents ← IO.FS.readBinFile src
   IO.FS.writeBinFile dst contents
 
-/-- Returns the normalized real path of a file if it exists. Otherwise, returns {lean}`""`. -/
+/-- Returns the normalized real path of a file if it exists. -/
 public def resolvePath (path : FilePath) : BaseIO FilePath := do
   match (← (IO.FS.realPath path).toBaseIO) with
   | .ok path =>
-    -- Real path does not guarantee the file exists on Windows
     if (← path.pathExists) then
       return path.normalize
     else
@@ -87,3 +83,10 @@ public def resolvePath (path : FilePath) : BaseIO FilePath := do
 @[inline] public def resolvePath? (path : FilePath) : BaseIO (Option FilePath) := do
   let path ← resolvePath path
   return if path.toString.isEmpty then none else some path
+
+/--
+Atomically updates the value of ref using f.
+This is a thread-safe alternative to ST.Ref.modify.
+-/
+@[inline] public def _root_.ST.Ref.atomicModify (ref : ST.Ref IO.RealWorld α) (f : α → α) : ST IO.RealWorld Unit :=
+  ref.modifyGet fun a => ((), f a)

@@ -253,7 +253,8 @@ public def get? (inputHash : Hash) (cache : CacheRef) : BaseIO (Option Json) :=
 public def insert
   [ToJson α] (inputHash : Hash) (val : α) (cache : CacheRef)
   (platformIndependent := false)
-: BaseIO Unit := cache.modify (·.insert inputHash (toJson val) platformIndependent)
+: BaseIO Unit :=
+  cache.atomicModify (·.insert inputHash (toJson val) platformIndependent)
 
 end CacheRef
 

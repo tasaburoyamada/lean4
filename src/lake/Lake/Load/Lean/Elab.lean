@@ -13,6 +13,7 @@ import Lake.DSL.Extensions
 import Lake.Util.JsonObject
 import Init.System.Platform
 import Lake.DSL.AttributesCore
+import Lake.Util.IO
 
 /-! # Lean Configuration Elaborator
 
@@ -26,19 +27,30 @@ namespace Lake
 
 /- Cache for the imported header environment of Lake configuration files. -/
 private builtin_initialize importEnvCache :
-  IO.Ref (Std.HashMap (Array Import) Environment) ← IO.mkRef {}
+  IO.Ref (Std.HashMap (Array Import) (IO.Promise (Except IO.Error Environment))) ← IO.mkRef {}
 
 /-- Like `importModules`, but fetch the resulting import state from the cache if possible. -/
 public def importModulesUsingCache
   (imports : Array Import) (opts : Options) (trustLevel : UInt32)
 : IO Environment := do
-  if let some env := (← importEnvCache.get)[imports]? then
-    return env
-
-  unsafe enableInitializersExecution  -- needed for `loadExts`
-  let env ← importModules (loadExts := true) imports opts trustLevel
-  importEnvCache.modify (·.insert imports env)
-  return env
+  let myPromise ← IO.Promise.new
+  let (promise, isWinner) ← importEnvCache.modifyGet fun cache =>
+    if let some promise := cache[imports]? then
+      ((promise, false), cache)
+    else
+      ((myPromise, true), cache.insert imports myPromise)
+  
+  if isWinner then
+    try
+      unsafe enableInitializersExecution  -- needed for `loadExts`
+      let env ← importModules (loadExts := true) imports opts trustLevel
+      promise.resolve (.ok env)
+    catch e =>
+      promise.resolve (.error e)
+      
+  match (← IO.wait promise.result!) with
+  | .ok env => return env
+  | .error e => throw e
 
 /-- Like `Lean.Elab.processHeader`, but using `importEnvCache`. -/
 -- TODO: Update to incorporate the module system
@@ -245,7 +257,7 @@ public def importConfigFile (cfg : LoadConfig) : LogIO Environment := do
     | .ok _ | .error (.noFileOrDirectory ..) =>
       h.putStrLn <| Json.pretty <| toJson
         {platform := System.Platform.target, leanHash := cfg.lakeEnv.leanGithash,
-          configHash, idx := cfg.pkgIdx, name := cfg.pkgName, options := lakeOpts : ConfigTrace}
+          configHash, idx := pkgIdx, name := pkgName, options := lakeOpts : ConfigTrace}
       h.truncate
       let env ← elabConfigFile
         cfg.pkgIdx cfg.pkgName cfg.pkgDir lakeOpts cfg.leanOpts cfg.configFile
